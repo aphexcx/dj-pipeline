@@ -70,7 +70,7 @@ fun processFile(file: File) {
 class MissingTagFieldException(fieldKey: FieldKey) : Exception("❌ ERROR: Missing tag field: [$fieldKey]")
 
 private fun getEnergyLevel(grouping: String): Int {
-    return grouping.split("-").first().trim().toInt()
+    return grouping.replace("Energy", "").trim().split("-").first().trim().toInt()
 }
 
 // Accepts a comment in the form 3A - 128 and returns the camelotKey and bpm
