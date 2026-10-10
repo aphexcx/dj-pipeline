@@ -1,97 +1,172 @@
 package cx.aphex.dj_pipeline
 
-
 import ealvatag.audio.AudioFileIO
 import ealvatag.tag.FieldKey
 import ealvatag.tag.NullTag
 import java.io.File
+import kotlin.system.exitProcess
 
-val VALID_EXTENSIONS: Array<String> = arrayOf(
-        "mp3", "aif", "aiff"
-)
+/*
+ * Rewrites the Mixed In Key comment ("3A - 128") into the DJ library format ("03A 128 E7 A#m")
+ * on every mp3/aif/aiff under the given paths.
+ *
+ * Usage: MainKt [--dry-run] [--verbose] <file-or-directory>...
+ *   --dry-run   report what would change without saving anything
+ *   --verbose   also print a line for every already-processed track
+ *
+ * Exit code is 1 if any track needs attention (missing/unrecognised tags, unreadable file).
+ */
 
-fun String.isValidExtension(): Boolean = this in VALID_EXTENSIONS
+val VALID_EXTENSIONS: Array<String> = arrayOf("mp3", "aif", "aiff")
 
-fun main(args: Array<String>) {
-    args.forEach {
-        val file = File(it)
-        when {
-            !file.exists() -> return@forEach
-            file.isDirectory -> processDirectory(file)
-            else -> processFile(file)
-        }
-    }
-}
+fun String.isValidExtension(): Boolean = this.lowercase() in VALID_EXTENSIONS
 
-fun processDirectory(dir: File) {
-    dir.walkBottomUp().forEach { processFile(it) }
-}
+/** Audio files we tag. Skips macOS "._" resource-fork files, which Dropbox sometimes leaves beside the real track. */
+fun shouldProcess(file: File): Boolean =
+    !file.name.startsWith("._") && file.extension.isValidExtension()
 
-fun processFile(file: File) {
-    if (!file.extension.isValidExtension()) {
-        return
-    }
-    val audioFile = AudioFileIO.read(file)
-
-    print("${audioFile.file} ")
-
-    val tag = audioFile.tag.or(NullTag.INSTANCE)
-    if (tag == NullTag.INSTANCE) { // there was no tag
-        throw Exception("❌ No id3 tag present in %s".format(audioFile.file))
-    }
-
-    val comment = tag.getValue(FieldKey.COMMENT).orNull()
-            ?: throw MissingTagFieldException(FieldKey.COMMENT)
-    val sharpKey = tag.getValue(FieldKey.KEY).orNull()
-            ?: throw MissingTagFieldException(FieldKey.KEY)
-    // Rekordbox doesn't actually write bpm to id3. Maybe figure out a different way to get rekordbox's bpm
-//    val rekordboxBpm = tag.getValue(FieldKey.BPM).orNull()?.toDouble()
-//            ?: throw MissingTagFieldException(FieldKey.BPM)
-
-    val energyLevel = getEnergyLevel(tag.getValue(FieldKey.GROUPING).orNull()
-            ?: throw MissingTagFieldException(FieldKey.GROUPING)
-    )
-    if (!comment.contains("-")) {
-        println("🚸 WARN: Comment tag not formatted in camelotKey - bpm format (or already processed): \"$comment\"")
-        return
-    }
-    getCamelotKeyAndBpm(comment).let { (camelotKey, bpm) ->
-        val newComment = makeComment(
-                makeCamelotKeyDoubleDigit(camelotKey),
-                sharpKey,
-                bpm,
-                energyLevel)
-        tag.setField(FieldKey.COMMENT, newComment)
-        audioFile.save()
-        println("✅")
-    }
-}
-
+/** Still thrown by processdeemix.kt; this script reports missing fields through [Plan.NeedsAttention] instead. */
 class MissingTagFieldException(fieldKey: FieldKey) : Exception("❌ ERROR: Missing tag field: [$fieldKey]")
 
-private fun getEnergyLevel(grouping: String): Int {
-    return grouping.replace("Energy", "").trim().split("-").first().trim().toInt()
+data class Options(val verbose: Boolean, val dryRun: Boolean, val paths: List<String>)
+
+fun parseArgs(args: Array<String>): Options = Options(
+    verbose = "--verbose" in args,
+    dryRun = "--dry-run" in args,
+    paths = args.filterNot { it.startsWith("--") },
+)
+
+/** The tag values the pipeline cares about. [comments] holds every comment frame on the file, in tag order. */
+data class TrackTags(val comments: List<String>, val key: String?, val grouping: String?)
+
+sealed class Plan {
+    data class Rewrite(val oldComment: String, val newComment: String) : Plan()
+    object AlreadyProcessed : Plan()
+    data class NeedsAttention(val reason: String) : Plan()
 }
 
-// Accepts a comment in the form 3A - 128 and returns the camelotKey and bpm
-private fun getCamelotKeyAndBpm(comment: String): Pair<String, Double> =
-        comment.split("-").map { it.trim() }.let { (camelotKey, bpmString) -> camelotKey to bpmString.toDouble() }
+/** Mixed In Key's comment: "3A - 128", "4B/2A - 127.98" */
+private val MIK_COMMENT = Regex("""^(\d{1,2}[AB](?:/\d{1,2}[AB])?)\s*-\s*(\d+(?:\.\d+)?)$""")
 
-// Makes a comment in the form:
-// 03A 128 E7 A#m
-private fun makeComment(
-        camelotKey: String,
-        sharpKey: String,
-        bpm: Double,
-        energyLevel: Int
-): String =
-        "$camelotKey ${"%.0f".format(bpm)} E$energyLevel $sharpKey"
+/** Our processed comment: "03A 128 E7 A#m", "04B/02A 128 E7 Gm" */
+private val PROCESSED_COMMENT = Regex("""^(\d{2}[AB](?:/\d{2}[AB])?) (\d+) E(\d+) (\S+)$""")
+
+/** Mixed In Key's grouping: "Energy 7", possibly with a label after it: "Energy 6 - Armada Music Albums" */
+private val ENERGY_GROUPING = Regex("""^\s*Energy\s*(\d+)""")
+
+/** Decides what to do with a track from its tags alone. Pure, so it is unit-testable without audio files. */
+fun planComment(tags: TrackTags): Plan {
+    // A processed comment wins, even when sitting behind a "Purchased at Beatport" note.
+    for (comment in tags.comments) {
+        val match = PROCESSED_COMMENT.find(comment.trim()) ?: continue
+        val (camelot, bpm, energy, key) = match.destructured
+        val canonical = makeComment(camelot, normaliseKey(key), bpm.toDouble(), energy.toInt())
+        return if (canonical == comment.trim()) Plan.AlreadyProcessed else Plan.Rewrite(comment, canonical)
+    }
+
+    val mikMatch = tags.comments.firstNotNullOfOrNull { MIK_COMMENT.find(it.trim()) }
+        ?: return if (tags.comments.isEmpty()) {
+            Plan.NeedsAttention("no comment tag (not analysed by Mixed In Key yet?)")
+        } else {
+            Plan.NeedsAttention("comment not in Mixed In Key format: " + tags.comments.joinToString(" | ") { "\"$it\"" })
+        }
+    val (camelotKey, bpmString) = mikMatch.destructured
+
+    val sharpKey = tags.key?.takeIf { it.isNotBlank() }
+        ?: return Plan.NeedsAttention("missing Key tag")
+    val grouping = tags.grouping
+        ?: return Plan.NeedsAttention("missing Grouping tag")
+    val energyLevel = ENERGY_GROUPING.find(grouping)?.groupValues?.get(1)?.toInt()
+        ?: return Plan.NeedsAttention("Grouping tag not in \"Energy N\" format: \"$grouping\"")
+
+    val newComment = makeComment(makeCamelotKeyDoubleDigit(camelotKey), normaliseKey(sharpKey), bpmString.toDouble(), energyLevel)
+    return Plan.Rewrite(mikMatch.value, newComment)
+}
+
+// Makes a comment in the form: 03A 128 E7 A#m
+private fun makeComment(camelotKey: String, key: String, bpm: Double, energyLevel: Int): String =
+    "$camelotKey ${"%.0f".format(bpm)} E$energyLevel $key"
 
 // Make camelot keys double digit, e.g. 1A -> 01A, 2B -> 02B, 11A -> 11A 4B/2A -> 04B/02A
-private fun makeCamelotKeyDoubleDigit(comment: String): String {
+fun makeCamelotKeyDoubleDigit(comment: String): String {
     val regex = """(\d+)(A|B)""".toRegex()
     return regex.replace(comment) {
         val (digits, rest) = it.destructured
         String.format("%02d", digits.toInt()) + rest
     }
+}
+
+private val KEY_SPELLING = Regex("""^([A-Ga-g])\s*([#♯b♭]?)\s*(.*)$""")
+private val MINOR_SUFFIXES = setOf("m", "min", "minor")
+private val MAJOR_SUFFIXES = setOf("", "maj", "major")
+
+/** Normalises key spelling to "Ab" for major and "Abm" for minor. Anything unrecognised is returned trimmed. */
+fun normaliseKey(raw: String): String {
+    val trimmed = raw.trim()
+    val match = KEY_SPELLING.find(trimmed) ?: return trimmed
+    val (letter, accidental, suffix) = match.destructured
+    val root = letter.uppercase() + when (accidental) { "♯" -> "#"; "♭" -> "b"; else -> accidental }
+    return when (suffix.trim().lowercase()) {
+        in MINOR_SUFFIXES -> root + "m"
+        in MAJOR_SUFFIXES -> root
+        else -> trimmed
+    }
+}
+
+data class Summary(val rewritten: Int, val alreadyProcessed: Int, val failures: List<Pair<File, String>>) {
+    val exitCode: Int get() = if (failures.isEmpty()) 0 else 1
+
+    fun report(): String = buildString {
+        appendLine("$rewritten rewritten, $alreadyProcessed already processed, ${failures.size} need attention")
+        failures.forEach { (file, reason) -> appendLine("❌ $file: $reason") }
+    }
+}
+
+fun main(args: Array<String>) {
+    val options = parseArgs(args)
+    if (options.paths.isEmpty()) {
+        System.err.println("usage: MainKt [--dry-run] [--verbose] <file-or-directory>...")
+        exitProcess(2)
+    }
+    val summary = processPaths(options)
+    print(summary.report())
+    exitProcess(summary.exitCode)
+}
+
+fun processPaths(options: Options): Summary {
+    var rewritten = 0
+    var alreadyProcessed = 0
+    val failures = mutableListOf<Pair<File, String>>()
+    val prefix = if (options.dryRun) "[dry-run] " else ""
+
+    options.paths.map(::File).filter { it.exists() }
+        .flatMap { if (it.isDirectory) it.walkBottomUp().filter(File::isFile).toList() else listOf(it) }
+        .filter(::shouldProcess)
+        .forEach { file ->
+            when (val plan = processFile(file, options.dryRun)) {
+                is Plan.Rewrite -> { rewritten++; println("$prefix✅ $file: \"${plan.oldComment}\" -> \"${plan.newComment}\"") }
+                is Plan.AlreadyProcessed -> { alreadyProcessed++; if (options.verbose) println("⏭ $file: already processed") }
+                is Plan.NeedsAttention -> { failures += file to plan.reason; println("❌ $file: ${plan.reason}") }
+            }
+        }
+    return Summary(rewritten, alreadyProcessed, failures)
+}
+
+/** Reads the tags, decides, and saves the new comment unless [dryRun]. Any exception becomes NeedsAttention so one bad file never stops the run. */
+fun processFile(file: File, dryRun: Boolean): Plan = try {
+    val audioFile = AudioFileIO.read(file)
+    val tag = audioFile.tag.or(NullTag.INSTANCE)
+    val tags = TrackTags(
+        comments = tag.getAll(FieldKey.COMMENT),
+        key = tag.getValue(FieldKey.KEY).orNull(),
+        grouping = tag.getValue(FieldKey.GROUPING).orNull(),
+    )
+    val plan = planComment(tags)
+    if (plan is Plan.Rewrite && !dryRun) {
+        tag.setField(FieldKey.COMMENT, plan.newComment)
+        audioFile.save()
+    }
+    plan
+} catch (e: Exception) {
+    Plan.NeedsAttention("${e.javaClass.simpleName}: ${e.message}")
 }
