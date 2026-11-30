@@ -1,10 +1,15 @@
 package cx.aphex.dj_pipeline
 
+import ealvatag.audio.AudioFileIO
+import ealvatag.tag.FieldKey
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 
 class NormaliseKeyTest {
@@ -42,6 +47,12 @@ class KeyFromCamelotTest {
     @Test fun `dual code gives both keys`() = assertEquals("Ab/Ebm", keyFromCamelot("4B/2A"))
     @Test fun `number past the end of the wheel has no key`() = assertNull(keyFromCamelot("13A"))
     @Test fun `zero has no key`() = assertNull(keyFromCamelot("0A"))
+    @Test fun `double zero has no key`() = assertNull(keyFromCamelot("00A"))
+    @Test fun `dual code with its second half off the wheel has no key`() = assertNull(keyFromCamelot("4B/13A"))
+    @Test fun `dual code with its first half off the wheel has no key`() = assertNull(keyFromCamelot("0A/2A"))
+    @Test fun `dual code with a missing half has no key`() = assertNull(keyFromCamelot("4B/"))
+    @Test fun `letter other than A or B has no key`() = assertNull(keyFromCamelot("5C"))
+    @Test fun `empty string has no key`() = assertNull(keyFromCamelot(""))
 }
 
 class PlanCommentTest {
@@ -91,9 +102,25 @@ class PlanCommentTest {
     @Test fun `blank key tag falls back to the camelot code too`() =
         assertEquals(Plan.Rewrite("3A - 128", "03A 128 E7 Bbm", keyDerived = true), planComment(mik("3A - 128", key = " ")))
 
+    @Test fun `missing key tag on a dual camelot code gives both keys`() =
+        assertEquals(Plan.Rewrite("4B/2A - 128", "04B/02A 128 E7 Ab/Ebm", keyDerived = true), planComment(mik("4B/2A - 128", key = null)))
+
+    @Test fun `comment with a derived dual key counts as processed on the next run`() =
+        assertEquals(Plan.AlreadyProcessed, planComment(TrackTags(listOf("04B/02A 128 E7 Ab/Ebm"), key = null, grouping = null)))
+
     @Test fun `missing key tag with a camelot code off the wheel needs attention and names the code`() {
         val plan = planComment(mik("13A - 128", key = null))
-        assertTrue(plan is Plan.NeedsAttention && "key" in plan.reason.lowercase() && "13A" in plan.reason)
+        assertTrue(plan is Plan.NeedsAttention && "wheel" in plan.reason && "13A" in plan.reason)
+    }
+
+    @Test fun `camelot code off the wheel needs attention even with a key tag`() {
+        val plan = planComment(mik("13A - 128", key = "Am"))
+        assertTrue(plan is Plan.NeedsAttention && "wheel" in plan.reason && "13A" in plan.reason)
+    }
+
+    @Test fun `camelot code zero needs attention even with a key tag`() {
+        val plan = planComment(mik("0A - 128", key = "Am"))
+        assertTrue(plan is Plan.NeedsAttention && "wheel" in plan.reason && "0A" in plan.reason)
     }
 
     @Test fun `missing grouping tag needs attention`() {
@@ -116,6 +143,57 @@ class RewriteDescriptionTest {
             "\"05A - 140\" -> \"05A 140 E6 Cm\" (no Key tag, key taken from Camelot code)",
             Plan.Rewrite("05A - 140", "05A 140 E6 Cm", keyDerived = true).describe(),
         )
+}
+
+/** Runs the real read -> plan -> save path on small silent audio files, so an upgrade that breaks tag reading or writing fails here. */
+class ProcessFileTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    /** Copies a silent fixture into the temp folder and tags it the way Mixed In Key leaves a track. */
+    private fun track(fixture: String, comment: String, key: String?, grouping: String = "Energy 6"): File {
+        val file = tmp.newFile(fixture)
+        file.writeBytes(javaClass.getResourceAsStream("/fixtures/$fixture")!!.use { it.readBytes() })
+        val audioFile = AudioFileIO.read(file)
+        val tag = audioFile.tagOrSetNewDefault
+        tag.setField(FieldKey.COMMENT, comment)
+        tag.setField(FieldKey.GROUPING, grouping)
+        if (key != null) tag.setField(FieldKey.KEY, key)
+        audioFile.save()
+        return file
+    }
+
+    private fun commentsOn(file: File): List<String> = AudioFileIO.read(file).tag.get().getAll(FieldKey.COMMENT)
+
+    @Test fun `rewritten comment is saved to an mp3`() {
+        val file = track("silence.mp3", comment = "5A - 140", key = "Cmin")
+        assertEquals(Plan.Rewrite("5A - 140", "05A 140 E6 Cm"), processFile(file, dryRun = false))
+        assertEquals(listOf("05A 140 E6 Cm"), commentsOn(file))
+    }
+
+    @Test fun `rewritten comment is saved to an aiff`() {
+        val file = track("silence.aiff", comment = "5A - 140", key = "Cmin")
+        assertEquals(Plan.Rewrite("5A - 140", "05A 140 E6 Cm"), processFile(file, dryRun = false))
+        assertEquals(listOf("05A 140 E6 Cm"), commentsOn(file))
+    }
+
+    @Test fun `aiff with no key tag is saved with the key from its camelot code`() {
+        val file = track("silence.aiff", comment = "05A - 140", key = null)
+        assertEquals(Plan.Rewrite("05A - 140", "05A 140 E6 Cm", keyDerived = true), processFile(file, dryRun = false))
+        assertEquals(listOf("05A 140 E6 Cm"), commentsOn(file))
+    }
+
+    @Test fun `saved track counts as processed on the next run`() {
+        val file = track("silence.mp3", comment = "5A - 140", key = "Cm")
+        processFile(file, dryRun = false)
+        assertEquals(Plan.AlreadyProcessed, processFile(file, dryRun = false))
+    }
+
+    @Test fun `dry run reports the rewrite but leaves the file untouched`() {
+        val file = track("silence.mp3", comment = "5A - 140", key = "Cm")
+        val before = file.readBytes()
+        assertEquals(Plan.Rewrite("5A - 140", "05A 140 E6 Cm"), processFile(file, dryRun = true))
+        assertArrayEquals(before, file.readBytes())
+    }
 }
 
 class ShouldProcessTest {
