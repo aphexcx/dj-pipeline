@@ -8,7 +8,8 @@ import kotlin.system.exitProcess
 
 /*
  * Rewrites the Mixed In Key comment ("3A - 128") into the DJ library format ("03A 128 E7 A#m")
- * on every mp3/aif/aiff under the given paths.
+ * on every mp3/aif/aiff under the given paths. The key comes from the Key tag, or from the
+ * Camelot code when a track has no Key tag.
  *
  * Usage: MainKt [--dry-run] [--verbose] <file-or-directory>...
  *   --dry-run   report what would change without saving anything
@@ -40,7 +41,11 @@ fun parseArgs(args: Array<String>): Options = Options(
 data class TrackTags(val comments: List<String>, val key: String?, val grouping: String?)
 
 sealed class Plan {
-    data class Rewrite(val oldComment: String, val newComment: String) : Plan()
+    /** [keyDerived] is true when the track had no Key tag and the key came from the Camelot code instead. */
+    data class Rewrite(val oldComment: String, val newComment: String, val keyDerived: Boolean = false) : Plan() {
+        fun describe(): String =
+            "\"$oldComment\" -> \"$newComment\"" + if (keyDerived) " (no Key tag, key taken from Camelot code)" else ""
+    }
     object AlreadyProcessed : Plan()
     data class NeedsAttention(val reason: String) : Plan()
 }
@@ -72,15 +77,18 @@ fun planComment(tags: TrackTags): Plan {
         }
     val (camelotKey, bpmString) = mikMatch.destructured
 
-    val sharpKey = tags.key?.takeIf { it.isNotBlank() }
-        ?: return Plan.NeedsAttention("missing Key tag")
+    // A track can carry a Mixed In Key comment but no Key tag; the Camelot code names the same key.
+    val keyTag = tags.key?.takeIf { it.isNotBlank() }
+    val key = keyTag?.let(::normaliseKey)
+        ?: keyFromCamelot(camelotKey)
+        ?: return Plan.NeedsAttention("missing Key tag, and Camelot code \"$camelotKey\" is not on the wheel")
     val grouping = tags.grouping
         ?: return Plan.NeedsAttention("missing Grouping tag")
     val energyLevel = ENERGY_GROUPING.find(grouping)?.groupValues?.get(1)?.toInt()
         ?: return Plan.NeedsAttention("Grouping tag not in \"Energy N\" format: \"$grouping\"")
 
-    val newComment = makeComment(makeCamelotKeyDoubleDigit(camelotKey), normaliseKey(sharpKey), bpmString.toDouble(), energyLevel)
-    return Plan.Rewrite(mikMatch.value, newComment)
+    val newComment = makeComment(makeCamelotKeyDoubleDigit(camelotKey), key, bpmString.toDouble(), energyLevel)
+    return Plan.Rewrite(mikMatch.value, newComment, keyDerived = keyTag == null)
 }
 
 // Makes a comment in the form: 03A 128 E7 A#m
@@ -95,6 +103,20 @@ fun makeCamelotKeyDoubleDigit(comment: String): String {
         String.format("%02d", digits.toInt()) + rest
     }
 }
+
+private val CAMELOT_CODE = Regex("""(\d{1,2})([AB])""")
+
+// Keys round the Camelot wheel from 1 to 12, spelled the way Mixed In Key writes them.
+private val CAMELOT_MINOR_KEYS = listOf("Abm", "Ebm", "Bbm", "Fm", "Cm", "Gm", "Dm", "Am", "Em", "Bm", "F#m", "Dbm")
+private val CAMELOT_MAJOR_KEYS = listOf("B", "F#", "Db", "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E")
+
+/** The key a Camelot code stands for: "5A" -> "Cm", "4B/2A" -> "Ab/Ebm". Null if a code is not on the wheel, e.g. "13A". */
+fun keyFromCamelot(camelot: String): String? =
+    camelot.split("/").map { code ->
+        val (number, letter) = CAMELOT_CODE.matchEntire(code.trim())?.destructured ?: return null
+        val wheel = if (letter == "A") CAMELOT_MINOR_KEYS else CAMELOT_MAJOR_KEYS
+        wheel.getOrNull(number.toInt() - 1) ?: return null
+    }.joinToString("/")
 
 private val KEY_SPELLING = Regex("""^([A-Ga-g])\s*([#♯b♭]?)\s*(.*)$""")
 private val MINOR_SUFFIXES = setOf("m", "min", "minor")
@@ -144,7 +166,7 @@ fun processPaths(options: Options): Summary {
         .filter(::shouldProcess)
         .forEach { file ->
             when (val plan = processFile(file, options.dryRun)) {
-                is Plan.Rewrite -> { rewritten++; println("$prefix✅ $file: \"${plan.oldComment}\" -> \"${plan.newComment}\"") }
+                is Plan.Rewrite -> { rewritten++; println("$prefix✅ $file: ${plan.describe()}") }
                 is Plan.AlreadyProcessed -> { alreadyProcessed++; if (options.verbose) println("⏭ $file: already processed") }
                 is Plan.NeedsAttention -> { failures += file to plan.reason; println("❌ $file: ${plan.reason}") }
             }
