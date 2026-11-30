@@ -13,8 +13,11 @@ repositories {
     maven(url = "https://s01.oss.sonatype.org/content/repositories/releases/")
 }
 
+kotlin {
+    jvmToolchain(21)
+}
+
 dependencies {
-    implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.4.21")
     testImplementation("junit:junit:4.13.2")
 
     implementation("com.ealva:ealvatag:0.4.6")
