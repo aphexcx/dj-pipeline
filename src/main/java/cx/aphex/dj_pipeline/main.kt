@@ -77,11 +77,12 @@ fun planComment(tags: TrackTags): Plan {
         }
     val (camelotKey, bpmString) = mikMatch.destructured
 
+    // Checked for every track, so a code like "13A" is never rewritten into a comment that then looks processed.
+    val camelotKeyName = keyFromCamelot(camelotKey)
+        ?: return Plan.NeedsAttention("Camelot code \"$camelotKey\" is not on the wheel")
     // A track can carry a Mixed In Key comment but no Key tag; the Camelot code names the same key.
     val keyTag = tags.key?.takeIf { it.isNotBlank() }
-    val key = keyTag?.let(::normaliseKey)
-        ?: keyFromCamelot(camelotKey)
-        ?: return Plan.NeedsAttention("missing Key tag, and Camelot code \"$camelotKey\" is not on the wheel")
+    val key = keyTag?.let(::normaliseKey) ?: camelotKeyName
     val grouping = tags.grouping
         ?: return Plan.NeedsAttention("missing Grouping tag")
     val energyLevel = ENERGY_GROUPING.find(grouping)?.groupValues?.get(1)?.toInt()
