@@ -2,6 +2,7 @@ package cx.aphex.dj_pipeline
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -24,6 +25,23 @@ class CamelotTest {
     @Test fun `single digit gets zero padded`() = assertEquals("01A", makeCamelotKeyDoubleDigit("1A"))
     @Test fun `double digit is unchanged`() = assertEquals("11A", makeCamelotKeyDoubleDigit("11A"))
     @Test fun `both halves of a dual key are padded`() = assertEquals("04B/02A", makeCamelotKeyDoubleDigit("4B/2A"))
+}
+
+class KeyFromCamelotTest {
+    @Test fun `minor codes follow mixed in key spelling round the wheel`() = assertEquals(
+        listOf("Abm", "Ebm", "Bbm", "Fm", "Cm", "Gm", "Dm", "Am", "Em", "Bm", "F#m", "Dbm"),
+        (1..12).map { keyFromCamelot("${it}A") },
+    )
+
+    @Test fun `major codes follow mixed in key spelling round the wheel`() = assertEquals(
+        listOf("B", "F#", "Db", "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E"),
+        (1..12).map { keyFromCamelot("${it}B") },
+    )
+
+    @Test fun `zero padded code is accepted`() = assertEquals("Cm", keyFromCamelot("05A"))
+    @Test fun `dual code gives both keys`() = assertEquals("Ab/Ebm", keyFromCamelot("4B/2A"))
+    @Test fun `number past the end of the wheel has no key`() = assertNull(keyFromCamelot("13A"))
+    @Test fun `zero has no key`() = assertNull(keyFromCamelot("0A"))
 }
 
 class PlanCommentTest {
@@ -67,9 +85,15 @@ class PlanCommentTest {
         assertTrue(plan is Plan.NeedsAttention && "Purchased at Beatport" in plan.reason)
     }
 
-    @Test fun `missing key tag needs attention`() {
-        val plan = planComment(mik("3A - 128", key = null))
-        assertTrue(plan is Plan.NeedsAttention && "key" in plan.reason.lowercase())
+    @Test fun `missing key tag falls back to the key the camelot code stands for`() =
+        assertEquals(Plan.Rewrite("05A - 140", "05A 140 E6 Cm", keyDerived = true), planComment(mik("05A - 140", key = null, grouping = "Energy 6")))
+
+    @Test fun `blank key tag falls back to the camelot code too`() =
+        assertEquals(Plan.Rewrite("3A - 128", "03A 128 E7 Bbm", keyDerived = true), planComment(mik("3A - 128", key = " ")))
+
+    @Test fun `missing key tag with a camelot code off the wheel needs attention and names the code`() {
+        val plan = planComment(mik("13A - 128", key = null))
+        assertTrue(plan is Plan.NeedsAttention && "key" in plan.reason.lowercase() && "13A" in plan.reason)
     }
 
     @Test fun `missing grouping tag needs attention`() {
@@ -81,6 +105,17 @@ class PlanCommentTest {
         val plan = planComment(mik("3A - 128", grouping = "Armada Music Albums"))
         assertTrue(plan is Plan.NeedsAttention && "grouping" in plan.reason.lowercase())
     }
+}
+
+class RewriteDescriptionTest {
+    @Test fun `shows the old and new comment`() =
+        assertEquals("\"3A - 128\" -> \"03A 128 E7 A#m\"", Plan.Rewrite("3A - 128", "03A 128 E7 A#m").describe())
+
+    @Test fun `says when the key came from the camelot code`() =
+        assertEquals(
+            "\"05A - 140\" -> \"05A 140 E6 Cm\" (no Key tag, key taken from Camelot code)",
+            Plan.Rewrite("05A - 140", "05A 140 E6 Cm", keyDerived = true).describe(),
+        )
 }
 
 class ShouldProcessTest {
